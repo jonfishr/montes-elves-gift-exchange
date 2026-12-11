@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gift Exchange — tests</title>
+  <style>
+    body { font: 14px/1.5 ui-monospace, Menlo, monospace; margin: 2rem; }
+    .fail { color: #b3261e; font-weight: bold; }
+    .ok { color: #1b6e3a; }
+    #summary { font-size: 1.2rem; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Logic tests</h1>
+  <pre id="out"></pre>
+  <div id="summary"></div>
+  <script type="module">
+    import { run } from './harness.js';
+    import './draw.test.js';
+    import './whiteElephant.test.js';
+    const out = document.getElementById('out');
+    const result = await run((line) => {
+      const span = document.createElement('span');
+      span.className = line.startsWith('FAIL') ? 'fail' : line.startsWith('ok') ? 'ok' : '';
+      span.textContent = line + '\n';
+      out.append(span);
+    });
+    const summary = document.getElementById('summary');
+    summary.textContent = result.failed ? `❌ ${result.failed} failed` : `✅ all ${result.passed} passed`;
+    summary.className = result.failed ? 'fail' : 'ok';
+    window.__testResult = { passed: result.passed, failed: result.failed };
+  </script>
+</body>
+</html>

@@ -1,0 +1,160 @@
+rules_version = '2';
+
+// Security rules for the Holiday Gift Exchange site.
+// Paste this whole file into Firebase console → Firestore Database → Rules → Publish.
+//
+// Who is who:
+//   - Everyone visiting the site gets an anonymous Firebase sign-in (no email/password).
+//   - An ORGANIZER is a browser listed in events/{e}/admins. You become one by creating
+//     the event or by opening the private organizer link (which contains an admin key).
+//   - A PARTICIPANT is a browser listed in events/{e}/members, pointing at a participant.
+//     You become one by signing up, or by opening your personal return link.
+//
+// Event ids, admin keys and return-link codes are long random strings, so only people
+// who were given a link can find an event.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function eventPath(e) { return /databases/$(database)/documents/events/$(e); }
+    function isAdmin(e) {
+      return signedIn() && exists(/databases/$(database)/documents/events/$(e)/admins/$(request.auth.uid));
+    }
+    function memberPath(e) { return /databases/$(database)/documents/events/$(e)/members/$(request.auth.uid); }
+    // True when this browser is signed in as participant `pid`.
+    function isMe(e, pid) {
+      return signedIn() && pid != null && exists(memberPath(e)) && get(memberPath(e)).data.pid == pid;
+    }
+    function gamePath(e) { return /databases/$(database)/documents/events/$(e)/game/state; }
+    function gameStarted(e) { return exists(gamePath(e)); }
+    // True while the event document is being created in this same batch by this user.
+    function creatingEvent(e) {
+      return !exists(eventPath(e)) && getAfter(eventPath(e)).data.createdBy == request.auth.uid;
+    }
+    function validName(d) {
+      return d.firstName is string && d.firstName.size() > 0 && d.firstName.size() <= 40
+        && d.lastName is string && d.lastName.size() > 0 && d.lastName.size() <= 40;
+    }
+
+    match /events/{e} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.mode in ['santa', 'elephant'];
+      allow update, delete: if isAdmin(e);
+
+      // Organizer devices.
+      match /admins/{uid} {
+        allow get: if signedIn() && (request.auth.uid == uid || isAdmin(e));
+        allow list: if isAdmin(e);
+        allow create: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['key'])
+          && (creatingEvent(e)
+              || exists(/databases/$(database)/documents/events/$(e)/adminKeys/$(request.resource.data.key)));
+        allow update: if false;
+        allow delete: if isAdmin(e);
+      }
+
+      // Secret keys from organizer links. Knowing the id is the secret, so no listing.
+      match /adminKeys/{key} {
+        allow get: if signedIn();
+        allow list: if false;
+        allow create: if signedIn() && (creatingEvent(e) || isAdmin(e));
+        allow delete: if isAdmin(e);
+      }
+
+      match /participants/{pid} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && request.resource.data.createdBy == request.auth.uid
+          && validName(request.resource.data)
+          && (isAdmin(e)
+              || (get(eventPath(e)).data.signupsOpen == true && !exists(memberPath(e))));
+        allow update: if isAdmin(e)
+          || (isMe(e, pid)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['firstName', 'lastName', 'wishlist'])
+              && validName(request.resource.data));
+        allow delete: if isAdmin(e);
+      }
+
+      // Personal return-link codes → participant. Knowing the id is the secret.
+      match /claims/{claim} {
+        allow get: if signedIn();
+        allow list: if isAdmin(e);
+        allow create: if signedIn() && request.resource.data.keys().hasOnly(['pid']) && (
+          isAdmin(e)
+          // or: created together with a brand-new participant this user is signing up as
+          || (!exists(/databases/$(database)/documents/events/$(e)/participants/$(request.resource.data.pid))
+              && getAfter(/databases/$(database)/documents/events/$(e)/participants/$(request.resource.data.pid)).data.createdBy == request.auth.uid)
+        );
+        allow update: if false;
+        allow delete: if isAdmin(e);
+      }
+
+      // Which participant each browser is. Only valid with a matching return-link code.
+      match /members/{uid} {
+        allow get: if signedIn() && (request.auth.uid == uid || isAdmin(e));
+        allow list: if isAdmin(e);
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['pid', 'claim'])
+          && getAfter(/databases/$(database)/documents/events/$(e)/claims/$(request.resource.data.claim)).data.pid == request.resource.data.pid;
+        allow delete: if isAdmin(e) || (signedIn() && request.auth.uid == uid);
+      }
+
+      // Secret Santa: giver → recipient. Only the giver and organizers can see it,
+      // until the organizer reveals, then everyone can.
+      match /assignments/{giver} {
+        allow read: if isAdmin(e) || isMe(e, giver)
+          || (signedIn() && get(eventPath(e)).data.santa.status == 'revealed');
+        allow write: if isAdmin(e);
+      }
+
+      // White Elephant: public "wrapped" teaser.
+      match /gifts/{pid} {
+        allow read: if signedIn();
+        // A gift only counts if it has a teaser AND its hidden details (with a title) are saved
+        // in the same write. Only people with a registered gift get a turn in the game.
+        allow create, update: if isMe(e, pid) && !gameStarted(e)
+          && request.resource.data.keys().hasOnly(['teaser'])
+          && request.resource.data.teaser is string
+          && request.resource.data.teaser.size() > 0 && request.resource.data.teaser.size() <= 140
+          && getAfter(/databases/$(database)/documents/events/$(e)/giftDetails/$(pid)).data.title.size() > 0;
+        allow delete: if isAdmin(e);
+      }
+
+      // White Elephant: what the gift really is. Hidden until it's opened in the game.
+      match /giftDetails/{pid} {
+        allow get: if isMe(e, pid) || (gameStarted(e) && pid in get(gamePath(e)).data.openedIds);
+        allow list: if false;
+        allow create, update: if isMe(e, pid) && !gameStarted(e)
+          && request.resource.data.keys().hasOnly(['title', 'details', 'link', 'image'])
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
+          // Optional photo: a small JPEG made by the browser (max ~150 KB).
+          && (!('image' in request.resource.data) || request.resource.data.image == ''
+              || (request.resource.data.image is string
+                  && request.resource.data.image.size() <= 200000
+                  && request.resource.data.image.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+')));
+        allow delete: if isAdmin(e);
+      }
+
+      // White Elephant game: config + action list. Organizers can do anything (undo, reset,
+      // act for absent players). The player whose turn it is may add exactly one move.
+      match /game/{doc} {
+        allow read: if signedIn();
+        allow create, delete: if isAdmin(e);
+        allow update: if isAdmin(e) || (
+          isMe(e, resource.data.activePid)
+          && request.resource.data.config == resource.data.config
+          && request.resource.data.actions.size() == resource.data.actions.size() + 1
+          && request.resource.data.actions[resource.data.actions.size()].by == resource.data.activePid
+          && request.resource.data.openedIds.hasAll(resource.data.openedIds)
+          && request.resource.data.openedIds.size() <= resource.data.openedIds.size() + 1
+        );
+      }
+    }
+  }
+}
